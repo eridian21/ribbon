@@ -18,6 +18,8 @@ final class ManagedWindow {
     var lastFrame: CGRect?
     /// Width fraction set with the toggle-width shortcut; nil uses the display's width.
     var widthOverride: CGFloat?
+    /// Just opened and not yet laid out; with animation on, it slides in from the right.
+    var isNew = false
 
     init(_ element: AXUIElement, pid: pid_t, home: String) {
         self.element = element
@@ -136,6 +138,17 @@ final class WindowManager {
     private var workspaceObserversInstalled = false
     private var clickMonitor: Any?
     private var pendingDisplayChange: DispatchWorkItem?
+
+    /// A window gliding from one position to another (animation), then set to `final`.
+    private struct Slide {
+        let window: ManagedWindow
+        let from: CGPoint
+        let to: CGPoint
+        let final: CGRect
+    }
+    private var slides: [Slide] = []
+    private var slideStart: TimeInterval = 0
+    private var slideTimer: Timer?
     private var refcon: UnsafeMutableRawPointer { Unmanaged.passUnretained(self).toOpaque() }
 
     init(config: RibbonConfig) {
@@ -214,6 +227,7 @@ final class WindowManager {
     @discardableResult
     func stop() -> [AXUIElement] {
         guard isRunning else { return [] }
+        cancelSlides()
         var order: [AXUIElement] = []
         for d in displays {
             guard let r = ribbons[d.id] else { continue }
@@ -415,6 +429,9 @@ final class WindowManager {
 
     func layout() {
         guard isRunning else { return }
+        // A new layout replaces any slide in progress; it starts from where windows are now.
+        cancelSlides()
+        var newSlides: [Slide] = []
         for d in displays {
             guard let r = ribbons[d.id] else { continue }
             r.windows.forEach { refreshSelectedTab($0) }
@@ -432,20 +449,123 @@ final class WindowManager {
                 x += widths[i] + config.gap
             }
 
-            // Show the focused window first, then its visible neighbours, then park the rest
-            // (avoids a flash of desktop).
-            if let current = r.current, let frame = frames[r.focused] {
-                setFrame(current, frame)
-            }
-            for i in shown where i != r.focused {
-                setFrame(r.windows[i], frames[i]!)
-            }
-            for (i, w) in r.windows.enumerated() where !shown.contains(i) {
+            // Targets: the focused window first, then its visible neighbours, then the parked
+            // rest (avoids a flash of desktop).
+            var targets: [(index: Int, frame: CGRect)] = []
+            if let frame = frames[r.focused] { targets.append((r.focused, frame)) }
+            for i in shown where i != r.focused { targets.append((i, frames[i]!)) }
+            for i in r.windows.indices where !shown.contains(i) {
                 let size = CGSize(width: widths[i], height: area.height)
-                setFrame(w, d.parkingFrame(size: size, among: displays))
+                targets.append((i, d.parkingFrame(size: size, among: displays)))
+            }
+
+            if config.animation.enabled {
+                planSlides(r, on: d, targets: targets, shown: shown, into: &newSlides)
+            } else {
+                for t in targets { setFrame(r.windows[t.index], t.frame) }
+            }
+            r.windows.forEach { $0.isNew = false }
+        }
+        if !newSlides.isEmpty { startSlides(newSlides) }
+        onChange?()
+    }
+
+    // MARK: Animation
+
+    /// Decides how each window gets to its target: a slide where that reads naturally,
+    /// otherwise an instant move. Only positions animate; resizes are always instant,
+    /// because apps redraw on every resize step and stutter.
+    private func planSlides(_ r: Ribbon, on d: Display, targets: [(index: Int, frame: CGRect)],
+                            shown: Range<Int>, into slides: inout [Slide]) {
+        func onThisDisplay(_ f: CGRect) -> Bool { d.frame.contains(CGPoint(x: f.midX, y: f.midY)) }
+        func onOtherDisplay(_ f: CGRect) -> Bool {
+            displays.contains { $0.id != d.id && $0.frame.contains(CGPoint(x: f.midX, y: f.midY)) }
+        }
+        /// Just past the left or right edge of this display (1pt showing), unless that would
+        /// cross onto another display.
+        func offscreen(_ size: CGSize, y: CGFloat, right: Bool) -> CGPoint? {
+            let x = right ? d.frame.maxX - 1 : d.frame.minX - size.width + 1
+            let rect = CGRect(origin: CGPoint(x: x, y: y), size: size)
+            return displays.contains { $0.id != d.id && $0.frame.intersects(rect) } ? nil : rect.origin
+        }
+        func slide(_ w: ManagedWindow, from: CGPoint, to: CGPoint, final: CGRect) {
+            w.lastFrame = final // so a pending resize retry doesn't fight the slide
+            slides.append(Slide(window: w, from: from, to: to, final: final))
+        }
+
+        let current = r.windows.map { $0.element.frame }
+        let visibleBefore = r.windows.indices.filter { i in
+            !r.windows[i].isNew && current[i].map(onThisDisplay) == true
+        }
+
+        for (i, target) in targets {
+            let w = r.windows[i]
+            guard let now = current[i], !onOtherDisplay(now) || w.isNew else {
+                setFrame(w, target) // e.g. arriving from another display: no slide across screens
+                continue
+            }
+            let wasVisible = !w.isNew && onThisDisplay(now)
+            let willBeVisible = shown.contains(i)
+            let sameSize = abs(now.width - target.width) < 1 && abs(now.height - target.height) < 1
+
+            if wasVisible && willBeVisible {
+                // Shifting along the screen (scrolling, a neighbour opening or closing).
+                if sameSize && !framesMatch(now, target) {
+                    slide(w, from: now.origin, to: target.origin, final: target)
+                } else {
+                    setFrame(w, target)
+                }
+            } else if willBeVisible {
+                // Coming on screen: from the right if new or after what was showing, else the left.
+                let fromRight = w.isNew || i > (visibleBefore.max() ?? -1)
+                guard let start = offscreen(target.size, y: target.minY, right: fromRight) else {
+                    setFrame(w, target)
+                    continue
+                }
+                w.element.setSize(target.size)
+                w.element.setPosition(start)
+                slide(w, from: start, to: target.origin, final: target)
+            } else if wasVisible {
+                // Leaving the screen: out past the nearer edge, then parked.
+                guard let end = offscreen(now.size, y: now.minY, right: i > shown.lowerBound) else {
+                    setFrame(w, target)
+                    continue
+                }
+                slide(w, from: now.origin, to: end, final: target)
+            } else {
+                setFrame(w, target)
             }
         }
-        onChange?()
+    }
+
+    private func startSlides(_ new: [Slide]) {
+        slides = new
+        slideStart = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.stepSlides() }
+        RunLoop.main.add(timer, forMode: .common) // keep animating while a menu is open
+        slideTimer = timer
+        stepSlides()
+    }
+
+    private func stepSlides() {
+        let duration = max(config.animation.duration, 0.01)
+        let t = min(1, (ProcessInfo.processInfo.systemUptime - slideStart) / duration)
+        let eased = 1 - pow(1 - t, 3) // ease-out: fast start, gentle stop
+        for s in slides {
+            s.window.element.setPosition(CGPoint(x: s.from.x + (s.to.x - s.from.x) * eased,
+                                                 y: s.from.y + (s.to.y - s.from.y) * eased))
+        }
+        if t >= 1 {
+            let finished = slides
+            cancelSlides()
+            for s in finished { setFrame(s.window, s.final) }
+        }
+    }
+
+    private func cancelSlides() {
+        slideTimer?.invalidate()
+        slideTimer = nil
+        slides = []
     }
 
     private func setFrame(_ w: ManagedWindow, _ target: CGRect, attempt: Int = 0) {
@@ -593,7 +713,7 @@ final class WindowManager {
         guard let id = activeID ?? displays.first?.id, let r = ribbons[id] else { return }
         var insertAt = r.insertionPoint
         var adopted: [AXUIElement] = []
-        for window in listed where adopt(window, pid: pid, into: id, at: insertAt) {
+        for window in listed where adopt(window, pid: pid, into: id, at: insertAt, isNew: true) {
             insertAt += 1
             adopted.append(window)
         }
@@ -633,10 +753,12 @@ final class WindowManager {
 
     /// Adds a window to a display's ribbon. Returns true if added.
     @discardableResult
-    private func adopt(_ el: AXUIElement, pid: pid_t, into displayID: String, at position: Int) -> Bool {
+    private func adopt(_ el: AXUIElement, pid: pid_t, into displayID: String, at position: Int, isNew: Bool = false) -> Bool {
         guard locate(el) == nil, isManageable(el), observers[pid] != nil,
               let r = ribbons[displayID] else { return false }
-        r.insert(ManagedWindow(el, pid: pid, home: displayID), at: position)
+        let w = ManagedWindow(el, pid: pid, home: displayID)
+        w.isNew = isNew
+        r.insert(w, at: position)
         observeWindow(el, pid: pid)
         return true
     }
@@ -765,7 +887,7 @@ final class WindowManager {
             focus(displayID: groupID, at: groupRibbon.index(of: el) ?? i)
             return
         }
-        if adopt(el, pid: el.pid, into: id, at: r.insertionPoint) {
+        if adopt(el, pid: el.pid, into: id, at: r.insertionPoint, isNew: true) {
             focus(displayID: id, at: r.index(of: el) ?? r.focused)
         } else if retries > 0, locate(el) == nil {
             // Some apps post "created" before the window's role/subrole are populated.

@@ -91,12 +91,15 @@ and **Reload Config** in Ribbon's menu bar menu. Leave out any setting to keep i
   "displays": {
     "builtin": { "width": 1.0 },
     "external": { "width": 0.5 }
-  }
+  },
+  "animation": { "enabled": true, "duration": 0.5 }
 }
 ```
 
 - `gap`: padding in points around windows and between windows shown side by side.
 - `displays`: window width per display; see [Window width per display](#window-width-per-display).
+- `animation`: slide windows into place instead of jumping (on by default); `duration` is in
+  seconds. See [Animation](#animation).
 - `floatingApps`: apps Ribbon ignores, by name or bundle ID (`osascript -e 'id of app "Name"'`).
 - `keys`: modifiers `cmd`/`super`, `shift`, `ctrl`, `opt`/`alt`; keys are letters, digits,
   `left`/`right`/`up`/`down`, `home`/`end`, `pageup`/`pagedown`, `f1`–`f12`, `space`, `tab`,
@@ -133,6 +136,19 @@ of the screen instead, so several sit side by side, which is handy on a large ex
 - **⌘⇧M** toggles the focused window between its display's width and full width (on a
   full-width display, between full and half width). Sending a window to another display resets
   it to that display's width.
+
+## Animation
+
+Windows slide instead of jumping: when you scroll
+along the ribbon, when a new window opens (it slides in from the right) and when a window closes
+(its neighbours slide together). `duration` sets how long each slide takes, in seconds (default
+`0.5`; try `0.2` for something snappier). Set `"enabled": false` to turn it off.
+
+macOS only lets Ribbon move other apps' windows, not draw them, so this is a series of small
+moves rather than a true animation. How smooth it looks depends on the app: lightweight apps
+glide, while heavy ones (browsers with many tabs, Electron apps) may stutter. Resizing (the width
+toggle, moving a window to another display) is always instant, and a window never slides across
+onto another monitor. If a slide looks choppy with your apps, shorten `duration` or turn it off.
 
 ## App shortcuts
 

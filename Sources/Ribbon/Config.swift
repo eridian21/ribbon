@@ -40,6 +40,16 @@ struct RibbonConfig: Equatable {
         var width: Double = 1.0
     }
 
+    /// Sliding animation when windows move (on by default). Only positions animate;
+    /// resizes stay instant.
+    var animation = Animation()
+
+    struct Animation: Equatable {
+        var enabled = true
+        /// Seconds per slide.
+        var duration: Double = 0.5
+    }
+
     /// The window width fraction for a display, clamped to 0.1–1.0.
     func windowWidth(for display: Display) -> CGFloat {
         let named = displays.first { $0.key.caseInsensitiveCompare(display.name) == .orderedSame }?.value
@@ -106,7 +116,7 @@ struct RibbonConfig: Equatable {
 }
 
 extension RibbonConfig: Codable {
-    private enum CodingKeys: String, CodingKey { case gap, floatingApps, keys, launch, displays }
+    private enum CodingKeys: String, CodingKey { case gap, floatingApps, keys, launch, displays, animation }
 
     init(from decoder: Decoder) throws {
         self.init()
@@ -116,6 +126,18 @@ extension RibbonConfig: Codable {
         keys = try c.decodeIfPresent(Keys.self, forKey: .keys) ?? keys
         launch = try c.decodeIfPresent([LaunchBinding].self, forKey: .launch) ?? launch
         displays = try c.decodeIfPresent([String: DisplaySettings].self, forKey: .displays) ?? displays
+        animation = try c.decodeIfPresent(Animation.self, forKey: .animation) ?? animation
+    }
+}
+
+extension RibbonConfig.Animation: Codable {
+    private enum CodingKeys: String, CodingKey { case enabled, duration }
+
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration) ?? duration
     }
 }
 
